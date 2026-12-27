@@ -123,7 +123,6 @@ export function initSwipeNavigation(
 
     return {
         blocksRequest: () => swipe.isBusy() && !issuingSwipeRequest,
-        hasSwipeRequest: () => swipeRequest,
 
         isBackground(event: Event): boolean {
             return nextFrame.isBackground(

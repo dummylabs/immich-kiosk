@@ -44,7 +44,7 @@ import { weatherRotationPosition } from "./weather";
 interface HTMXEvent extends Event {
     detail: {
         xhr?: XMLHttpRequest;
-        successful: boolean;
+        successful?: boolean;
         parameters: FormData;
         method: string;
         pathInfo: {
@@ -413,33 +413,6 @@ function addEventListeners(): void {
         recordRequestStatus,
     });
 
-    // Unable to send ajax. probably offline.
-    htmx.on("htmx:sendError", (event: Event) => {
-        if (swipeNavigation?.isBackground(event)) return;
-        const path = (event as HTMXEvent).detail?.pathInfo?.requestPath;
-        if (
-            path &&
-            isAssetRequestPath(path) &&
-            !swipeNavigation?.hasSwipeRequest()
-        ) {
-            releaseRequestLock();
-        }
-
-        if (!offlineSVG) {
-            console.error("offline svg missing");
-            return;
-        }
-
-        offlineSVG.classList.add("offline");
-    });
-
-    // Server online check. Fires after every AJAX request.
-    htmx.on("htmx:afterRequest", (event: Event) => {
-        if (swipeNavigation?.isBackground(event)) return;
-        const { detail } = event as HTMXEvent;
-        recordRequestStatus(detail.pathInfo.requestPath, detail.successful);
-    });
-
     function recordRequestStatus(path: string, successful: boolean): void {
         if (!offlineSVG) {
             console.error("offline svg missing");
@@ -494,19 +467,22 @@ function addEventListeners(): void {
 
     htmx.on("htmx:afterRequest", (event: Event) => {
         if (swipeNavigation?.isBackground(event)) return;
-        const e = event as HTMXEvent;
-        const path = e.detail?.pathInfo?.requestPath || "";
-        if (swipeNavigation?.handleAfterRequest(path, e.detail?.xhr)) return;
+        const { detail } = event as HTMXEvent;
+        const path = detail.pathInfo.requestPath;
+        // HTMX leaves successful unset when the XHR fails before a response.
+        const successful = detail.successful === true;
+        recordRequestStatus(path, successful);
+        if (swipeNavigation?.handleAfterRequest(path, detail.xhr)) return;
 
         // Timeouts, aborts and error responses never swap, so after-swap
         // won't release the lock. Successful responses keep it until their
         // (possibly deferred) swap.
-        if (!e.detail?.successful && isAssetRequestPath(path)) {
+        if (!successful && isAssetRequestPath(path)) {
             releaseRequestLock();
         }
 
         // Deferred swaps restart polling via initFramePreload instead.
-        if (isSwapDeferred(e.detail?.xhr)) return;
+        if (isSwapDeferred(detail.xhr)) return;
 
         restartPollingForAssetRequest(path);
     });
