@@ -34,3 +34,23 @@
 @import url("./theme-blur.css");
 @import url("./multiselect.css");
 @import url("./recovery.css");
+
+#navigation-interaction-area {
+    touch-action: pan-y pinch-zoom;
+}
+
+#kiosk.swipe-active {
+    transition: none;
+    opacity: 1;
+}
+
+#kiosk.swipe-active > .frame:not(.swipe-outgoing, .swipe-preview, .htmx-added) {
+    visibility: hidden;
+}
+
+#kiosk.swipe-active > .frame,
+#kiosk > .swipe-entered.htmx-added,
+.transition-cross-fade #kiosk > .swipe-entered {
+    animation: none !important;
+    opacity: 1;
+}

@@ -94,7 +94,10 @@ export function isSwapDeferred(xhr: XMLHttpRequest | undefined): boolean {
  *
  * @param onSwapped Called with the request path after a deferred swap.
  */
-export function initFramePreload(onSwapped: (requestPath: string) => void) {
+export function initFramePreload(
+    onSwapped: (requestPath: string) => void,
+    beforeSwap: (detail: HtmxBeforeSwapDetails) => Promise<void> | undefined,
+) {
     // Defining an extension gives access to htmx's internal API.
     htmx.defineExtension("kiosk-frame-preload", {
         init: (internalApi: HtmxInternalApi) => {
@@ -126,14 +129,15 @@ export function initFramePreload(onSwapped: (requestPath: string) => void) {
         }
 
         const urls = [...new Set(html.match(FRAME_IMAGE_PATTERN) ?? [])];
-        if (urls.length === 0) return;
+        const ready = beforeSwap(detail);
+        if (urls.length === 0 && !ready) return;
 
         const internalApi = api;
         detail.shouldSwap = false;
         deferred.add(detail.xhr);
 
         // Keep the preloaded images referenced until the swap has run.
-        preloadAll(urls).then((images) => {
+        Promise.all([preloadAll(urls), ready]).then(([images]) => {
             performSwap(internalApi, detail, requestElt, html);
             onSwapped(detail.pathInfo.requestPath);
             void images;
