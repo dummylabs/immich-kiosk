@@ -48,7 +48,12 @@
     visibility: hidden;
 }
 
-#kiosk.swipe-active > .frame,
+#kiosk.swipe-active > .swipe-outgoing {
+    opacity: 1 !important;
+}
+
+#kiosk.swipe-active > .swipe-preview,
+#kiosk.swipe-active > .frame.htmx-added:not(.swipe-outgoing),
 #kiosk > .swipe-entered.htmx-added,
 .transition-cross-fade #kiosk > .swipe-entered {
     animation: none !important;

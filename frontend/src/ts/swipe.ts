@@ -11,7 +11,7 @@ interface Gesture {
 const sideAreas =
     "#navigation-interaction-area--previous-asset, #navigation-interaction-area--next-asset";
 
-function historyEntries(): string[] {
+export function historyEntries(): string[] {
     return Array.from(
         document.querySelectorAll<HTMLInputElement>(".kiosk-history--entry"),
         (entry) => entry.value,
@@ -23,12 +23,42 @@ export function canSwipeBack(): boolean {
     return history.length >= 2 && !history[0].startsWith("*");
 }
 
+// Previews are visual only. Keep the actual response inert until its HTMX swap.
+export function makePreview(
+    source: HTMLElement | null,
+): HTMLElement | undefined {
+    if (
+        !source?.querySelector("img") ||
+        source.querySelector("video:not(.live-photo)")
+    )
+        return;
+    const frame = document.importNode(source, true);
+    for (const node of frame.querySelectorAll("script, video, [hx-get]"))
+        node.remove();
+    for (const node of frame.querySelectorAll("[id]"))
+        node.removeAttribute("id");
+    frame.classList.remove("swipe-outgoing", "htmx-added");
+    frame.style.removeProperty("translate");
+    frame.style.removeProperty("transition");
+    frame.classList.add("swipe-preview");
+    frame.inert = true;
+    frame.setAttribute("aria-hidden", "true");
+    return frame;
+}
+
+function isReady(frame: HTMLElement): boolean {
+    return Array.from(frame.querySelectorAll("img")).every(
+        (image) => image.complete && image.naturalWidth > 0,
+    );
+}
+
 export function initSwipe(
     kiosk: HTMLElement,
     stage: HTMLElement,
     hold: () => boolean,
     cancel: () => void,
     navigate: (direction: Direction) => void,
+    forwardPreview: () => HTMLElement | undefined,
 ) {
     const neighbors = new Map<string, HTMLElement>();
     let current: HTMLElement | null = null;
@@ -36,7 +66,6 @@ export function initSwipe(
     let outgoing: HTMLElement | null = null;
     let preview: HTMLElement | undefined;
     let direction: Direction | undefined;
-    let settling: Promise<void> | undefined;
     let touchClick = false;
     let suppressClick = false;
 
@@ -50,21 +79,25 @@ export function initSwipe(
     const duration = () =>
         matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 190;
 
+    function setPreview(next: HTMLElement | undefined) {
+        if (preview === next) return;
+        preview?.remove();
+        preview = next;
+        if (preview) kiosk.append(preview);
+    }
+
     function showPreview(delta: Direction) {
         const history = historyEntries();
         const index = history.findIndex((entry) => entry.startsWith("*"));
         const cached =
             index < 0 ? undefined : neighbors.get(history[index + delta]);
-        const ready =
-            cached &&
-            Array.from(cached.querySelectorAll("img")).every(
-                (image) => image.complete && image.naturalWidth > 0,
-            );
-        const neighbor = ready ? cached : undefined;
-        if (preview === neighbor) return;
-        preview?.remove();
-        preview = neighbor;
-        if (preview) kiosk.append(preview);
+        setPreview(
+            cached && isReady(cached)
+                ? cached
+                : delta === 1
+                  ? forwardPreview()
+                  : undefined,
+        );
     }
 
     function move(x: number, delta: Direction, ms = 0) {
@@ -80,7 +113,6 @@ export function initSwipe(
         outgoing?.style.removeProperty("translate");
         outgoing = null;
         direction = undefined;
-        settling = undefined;
         kiosk.classList.remove("swipe-active");
     }
 
@@ -92,18 +124,23 @@ export function initSwipe(
         }
         suppressClick = true;
         direction = delta;
-        if (delta) showPreview(delta);
+        if (delta) {
+            showPreview(delta);
+            navigate(delta);
+            return;
+        }
         const ms = duration();
         const restingDirection =
-            delta ?? (Number.parseFloat(outgoing.style.translate) > 0 ? -1 : 1);
-        move(delta ? -delta * kiosk.clientWidth : 0, restingDirection, ms);
-        settling = new Promise((resolve) => window.setTimeout(resolve, ms));
-        if (delta) navigate(delta);
-        else
-            settling.then(() => {
-                clear();
-                cancel();
-            });
+            Number.parseFloat(outgoing.style.translate) > 0 ? -1 : 1;
+        move(0, restingDirection, ms);
+        void delay(ms).then(() => {
+            clear();
+            cancel();
+        });
+    }
+
+    function delay(ms: number): Promise<void> {
+        return new Promise((resolve) => window.setTimeout(resolve, ms));
     }
 
     document.addEventListener(
@@ -124,7 +161,7 @@ export function initSwipe(
             !touchClick ||
             !event.isPrimary ||
             gesture ||
-            settling ||
+            outgoing ||
             !current ||
             event.clientX < 24 ||
             event.clientX > innerWidth - 24 ||
@@ -157,8 +194,11 @@ export function initSwipe(
         gesture.peak = Math.max(gesture.peak, Math.abs(dx));
         const delta = dx > 0 ? -1 : 1;
         showPreview(delta);
-        const limited =
-            Math.min(Math.abs(dx), kiosk.clientWidth) * Math.sign(dx);
+        // Keep part of the current frame on screen until we have something
+        // to reveal. The threshold still uses the actual finger travel.
+        const width = kiosk.clientWidth;
+        const limit = preview ? width : width * 0.55;
+        const limited = Math.min(Math.abs(dx), limit) * Math.sign(dx);
         move(delta === -1 && !canSwipeBack() ? limited * 0.13 : limited, delta);
     });
     stage.addEventListener("pointerup", (event) => {
@@ -207,35 +247,27 @@ export function initSwipe(
     return {
         isBusy: () => gesture !== undefined || outgoing !== null,
         isNavigating: () => direction !== undefined,
-        wait: () => settling,
+        async animateTo(incoming: HTMLElement | undefined) {
+            if (!direction || !outgoing) return;
+            if (!preview) setPreview(incoming);
+            if (!preview) return;
+            const x = Number.parseFloat(outgoing.style.translate) || 0;
+            move(x, direction);
+            preview.getBoundingClientRect();
+            const ms = duration();
+            move(-direction * kiosk.clientWidth, direction, ms);
+            await delay(ms);
+        },
         remember() {
-            if (
-                !current?.querySelector("img") ||
-                current.querySelector("video:not(.live-photo)")
-            )
-                return;
             const key = historyEntries()
                 .find((entry) => entry.startsWith("*"))
                 ?.slice(1);
             if (!key) return;
-            const frame = current.cloneNode(true) as HTMLElement;
-            frame
-                .querySelectorAll("script, video, [hx-get]")
-                .forEach((node) => {
-                    node.remove();
-                });
-            frame.querySelectorAll("[id]").forEach((node) => {
-                node.removeAttribute("id");
-            });
-            frame.classList.remove("swipe-outgoing", "htmx-added");
-            frame.style.removeProperty("translate");
-            frame.style.removeProperty("transition");
-            frame.classList.add("swipe-preview");
-            frame.inert = true;
-            frame.setAttribute("aria-hidden", "true");
+            const frame = makePreview(current);
+            if (!frame) return;
             neighbors.delete(key);
             neighbors.set(key, frame);
-            if (neighbors.size > 2) {
+            if (neighbors.size > 4) {
                 const oldest = neighbors.keys().next().value;
                 if (oldest) neighbors.delete(oldest);
             }
@@ -243,18 +275,6 @@ export function initSwipe(
         swapped(frame: HTMLElement) {
             current = frame;
             if (!direction) return;
-            if (!preview) {
-                const ms = duration();
-                slide(frame, direction * kiosk.clientWidth);
-                frame.getBoundingClientRect();
-                slide(frame, 0, ms);
-                window.setTimeout(() => {
-                    if (frame !== outgoing) {
-                        frame.style.removeProperty("transition");
-                        frame.style.removeProperty("translate");
-                    }
-                }, ms);
-            }
             // htmx's added class may outlive this swipe. Suppress the configured
             // automatic transition only on the frame inserted by the gesture.
             frame.classList.add("swipe-entered");

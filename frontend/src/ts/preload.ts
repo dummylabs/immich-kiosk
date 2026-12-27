@@ -1,5 +1,6 @@
 import type { HtmxBeforeSwapDetails, HtmxSwapSpecification } from "htmx.org";
 import htmx from "htmx.org";
+import { makePreview } from "./swipe";
 
 /**
  * Frame image preloading.
@@ -29,13 +30,18 @@ const deferred = new WeakSet<XMLHttpRequest>();
  * Loads and decodes every URL. Resolves with the image elements once all have
  * decoded or failed, or once the timeout passes.
  */
-async function preloadAll(urls: string[]): Promise<HTMLImageElement[]> {
+async function preloadAll(
+    urls: string[],
+    preview?: HTMLElement,
+): Promise<HTMLImageElement[]> {
     const images = urls.map((url) => {
         const img = new Image();
         img.decoding = "async";
         img.src = url;
         return img;
     });
+
+    if (preview) images.push(...preview.querySelectorAll("img"));
 
     const decoded = Promise.all(
         images.map((img) => img.decode().catch(() => undefined)),
@@ -52,17 +58,30 @@ async function preloadAll(urls: string[]): Promise<HTMLImageElement[]> {
     });
 }
 
+export async function prepareSwipeFrame(html: string) {
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    const frame = template.content.querySelector<HTMLElement>(".frame");
+    const preview = makePreview(frame);
+    const images = await preloadAll([], preview);
+    const failed =
+        !frame ||
+        frame.classList.contains("frame-error") ||
+        images.some((image) => !image.complete || image.naturalWidth === 0);
+    return { preview: failed ? undefined : preview, failed };
+}
+
 /**
  * Performs a swap that was cancelled in htmx:beforeSwap, with the swap
  * specification, target and event info htmx would have used. History
  * updates and hx-select are not handled.
  */
-function performSwap(
-    api: HtmxInternalApi,
+export function swapFrameResponse(
     detail: HtmxBeforeSwapDetails,
     requestElt: Element,
     html: string,
 ): void {
+    if (!api) return;
     const swapSpec = api.getSwapSpecification(requestElt, detail.swapOverride);
     if (!("ignoreTitle" in swapSpec)) {
         swapSpec.ignoreTitle = detail.ignoreTitle;
@@ -96,7 +115,10 @@ export function isSwapDeferred(xhr: XMLHttpRequest | undefined): boolean {
  */
 export function initFramePreload(
     onSwapped: (requestPath: string) => void,
-    beforeSwap: (detail: HtmxBeforeSwapDetails) => Promise<void> | undefined,
+    animateSwipe: (
+        detail: HtmxBeforeSwapDetails,
+        html: string,
+    ) => Promise<boolean> | undefined,
 ) {
     // Defining an extension gives access to htmx's internal API.
     htmx.defineExtension("kiosk-frame-preload", {
@@ -128,17 +150,25 @@ export function initFramePreload(
             return;
         }
 
+        const animation = animateSwipe(detail, html);
         const urls = [...new Set(html.match(FRAME_IMAGE_PATTERN) ?? [])];
-        const ready = beforeSwap(detail);
-        if (urls.length === 0 && !ready) return;
+        if (urls.length === 0 && !animation) return;
 
-        const internalApi = api;
         detail.shouldSwap = false;
         deferred.add(detail.xhr);
 
+        if (animation) {
+            void animation.then((ready) => {
+                if (!ready) return;
+                swapFrameResponse(detail, requestElt, html);
+                onSwapped(detail.pathInfo.requestPath);
+            });
+            return;
+        }
+
         // Keep the preloaded images referenced until the swap has run.
-        Promise.all([preloadAll(urls), ready]).then(([images]) => {
-            performSwap(internalApi, detail, requestElt, html);
+        void preloadAll(urls).then((images) => {
+            swapFrameResponse(detail, requestElt, html);
             onSwapped(detail.pathInfo.requestPath);
             void images;
         });

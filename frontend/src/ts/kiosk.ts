@@ -1,5 +1,8 @@
 import { formatRFC3339 } from "date-fns/formatRFC3339";
-import htmx, { type HtmxBeforeSwapDetails } from "htmx.org";
+import htmx, {
+    type HtmxBeforeSwapDetails,
+    type HtmxResponseInfo,
+} from "htmx.org";
 import "htmx-ext-sse";
 import type { TimeFormat } from "./clock";
 import { initClock } from "./clock";
@@ -18,6 +21,7 @@ import {
     toggleRedirectsOverlay,
 } from "./menu";
 import { registerVideoMuteApi, toggleMute } from "./mute";
+import { type BufferedNext, initNextFrameBuffer } from "./next-frame";
 import {
     assetRequestStarted,
     getUserPauseCount,
@@ -32,7 +36,12 @@ import {
     triggerNewAsset,
     videoHandler,
 } from "./polling";
-import { initFramePreload, isSwapDeferred } from "./preload";
+import {
+    initFramePreload,
+    isSwapDeferred,
+    prepareSwipeFrame,
+    swapFrameResponse,
+} from "./preload";
 import { tryRecoveryMode } from "./recovery";
 import { sleepMode } from "./sleep";
 import { canSwipeBack, initSwipe } from "./swipe";
@@ -148,6 +157,7 @@ const offlineSVG = htmx.find("#offline") as HTMLElement | null;
 
 let requestInFlight = false;
 let swipe: ReturnType<typeof initSwipe> | undefined;
+let nextFrame: ReturnType<typeof initNextFrameBuffer> | undefined;
 let issuingSwipeRequest = false;
 let swipeRequest = false;
 // User pause count when the current asset request began.
@@ -251,19 +261,22 @@ async function init(): Promise<void> {
 
     const swipeStage = document.getElementById("navigation-interaction-area");
     if (kiosk && swipeStage && !kioskData.disableNavigation) {
+        nextFrame = initNextFrameBuffer(kiosk);
         swipe = initSwipe(
             kiosk,
             swipeStage,
             holdForSwipe,
             resumeAfterSwipe,
             requestSwipe,
+            () => nextFrame?.preview(),
         );
     }
     addEventListeners();
-    initFramePreload(restartPollingAfterDeferredSwap, (detail) => {
+    initFramePreload(restartPollingAfterDeferredSwap, (detail, html) => {
         if (detail.target === kiosk && swipeRequest && swipe?.isNavigating()) {
-            detail.swapOverride = "innerHTML";
-            return swipe.wait();
+            return prepareSwipeFrame(html).then((frame) =>
+                animateSwipeResponse(detail, frame),
+            );
         }
     });
 
@@ -443,6 +456,72 @@ function requestSwipe(direction: -1 | 1): void {
     if (!swipeRequest) swipe?.failed();
 }
 
+async function animateSwipeResponse(
+    detail: HtmxBeforeSwapDetails,
+    frame: Awaited<ReturnType<typeof prepareSwipeFrame>>,
+): Promise<boolean> {
+    if (frame.failed) {
+        finishFailedSwipe();
+        return false;
+    }
+    await swipe?.animateTo(frame.preview);
+    detail.swapOverride = "innerHTML";
+    return true;
+}
+
+async function applyBufferedNext(
+    pending: BufferedNext,
+    source: Element,
+    path: string,
+): Promise<void> {
+    const { response, successful } = await pending;
+    recordRequestStatus(path, successful);
+    if (!response) {
+        if (swipeRequest) finishFailedSwipe();
+        else {
+            releaseRequestLock();
+            restartPollingAfterDeferredSwap(path);
+        }
+        return;
+    }
+    const { detail, frame } = response;
+    swipe?.remember();
+    if (swipeRequest && !(await animateSwipeResponse(detail, frame))) return;
+    swapFrameResponse(detail, source, detail.serverResponse);
+    restartPollingAfterDeferredSwap(path);
+}
+
+function isBackground(event: Event): boolean {
+    return (
+        nextFrame?.isBackground(
+            (event as CustomEvent<HtmxResponseInfo>).detail,
+        ) ?? false
+    );
+}
+
+function recordRequestStatus(path: string, successful: boolean): void {
+    if (!offlineSVG) {
+        console.error("offline svg missing");
+        return;
+    }
+    const assetRequest = isAssetRequestPath(path);
+    if (successful) {
+        if (assetRequest || isPollingPausedByUser())
+            assetRequestsFailing = false;
+        if (!assetRequestsFailing) offlineSVG.classList.remove("offline");
+        timeouts[path] = 0;
+        consecutiveFailedRequests = 0;
+    } else {
+        if (assetRequest) assetRequestsFailing = true;
+        offlineSVG.classList.add("offline");
+        consecutiveFailedRequests += 1;
+        if (consecutiveFailedRequests > FAILED_REQUEST_RETRIES) {
+            consecutiveFailedRequests = 0;
+            tryRecoveryMode();
+        }
+    }
+}
+
 function finishFailedSwipe(): void {
     swipeRequest = false;
     releaseRequestLock();
@@ -463,6 +542,7 @@ function finishFailedSwipe(): void {
 function addEventListeners(): void {
     // Unable to send ajax. probably offline.
     htmx.on("htmx:sendError", (event: Event) => {
+        if (isBackground(event)) return;
         const path = (event as HTMXEvent).detail?.pathInfo?.requestPath;
         if (path && isAssetRequestPath(path) && !swipeRequest) {
             releaseRequestLock();
@@ -476,38 +556,10 @@ function addEventListeners(): void {
         offlineSVG.classList.add("offline");
     });
 
-    // Server online check. Fires after every AJAX request.
     htmx.on("htmx:afterRequest", (event: Event) => {
-        const e = event as HTMXEvent;
-        if (!offlineSVG) {
-            console.error("offline svg missing");
-            return;
-        }
-
-        const isAssetRequest = isAssetRequestPath(
-            e.detail.pathInfo.requestPath,
-        );
-
-        if (e.detail.successful) {
-            if (isAssetRequest || isPollingPausedByUser()) {
-                assetRequestsFailing = false;
-            }
-            if (!assetRequestsFailing) {
-                offlineSVG.classList.remove("offline");
-            }
-            timeouts[e.detail.pathInfo.requestPath] = 0;
-            consecutiveFailedRequests = 0;
-        } else {
-            if (isAssetRequest) {
-                assetRequestsFailing = true;
-            }
-            offlineSVG.classList.add("offline");
-            consecutiveFailedRequests += 1;
-            if (consecutiveFailedRequests > FAILED_REQUEST_RETRIES) {
-                consecutiveFailedRequests = 0;
-                tryRecoveryMode();
-            }
-        }
+        if (isBackground(event)) return;
+        const { detail } = event as HTMXEvent;
+        recordRequestStatus(detail.pathInfo.requestPath, detail.successful);
     });
 
     htmx.on("htmx:beforeSwap", (event: Event) => {
@@ -529,9 +581,11 @@ function addEventListeners(): void {
         messageShown =
             frame.classList.contains("frame-error") ||
             frame.classList.contains("frame-message");
+        if (!messageShown) queueMicrotask(() => nextFrame?.warm());
     });
 
     htmx.on("htmx:beforeSend", (event: Event) => {
+        if (isBackground(event)) return;
         const e = event as HTMXEvent;
         if (isAssetRequestPath(e.detail?.pathInfo?.requestPath || "")) {
             assetRequestStarted();
@@ -539,6 +593,7 @@ function addEventListeners(): void {
     });
 
     htmx.on("htmx:afterRequest", (event: Event) => {
+        if (isBackground(event)) return;
         const e = event as HTMXEvent;
         const path = e.detail?.pathInfo?.requestPath || "";
 
@@ -561,6 +616,7 @@ function addEventListeners(): void {
     });
 
     htmx.on("htmx:timeout", (event: Event) => {
+        if (isBackground(event)) return;
         const e = event as HTMXEvent;
 
         let currentTimeout = timeouts[e.detail.pathInfo.requestPath];
@@ -766,6 +822,13 @@ function setRequestLock(e: HTMXEvent): void {
 
     requestInFlight = true;
     swipeRequest = issuingSwipeRequest;
+
+    const buffered = nextFrame?.take(path);
+    if (buffered && e.target instanceof Element) {
+        e.preventDefault();
+        assetRequestStarted();
+        void applyBufferedNext(buffered, e.target, path);
+    }
 }
 
 /**
